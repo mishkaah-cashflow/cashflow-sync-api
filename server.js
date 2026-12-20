@@ -47,6 +47,12 @@ async function hfFetch(url, options = {}) {
 
 async function loadGroup(gid) {
   if (groups.has(gid)) return groups.get(gid);
+  // نسخة محلية على القرص: تنجّي المجموعة لو إعادة تشغيل حصلت قبل الحفظ على التخزين
+  try {
+    const fs = await import('node:fs/promises');
+    const cached = JSON.parse(await fs.readFile(`/tmp/cashflow-groups/${gid}.json`, 'utf8'));
+    if (cached && cached.gid === gid) { groups.set(gid, cached); return cached; }
+  } catch (error) { /* مفيش نسخة محلية */ }
   if (STORE_DIR) {
     try {
       const fs = await import('node:fs/promises');
@@ -56,16 +62,38 @@ async function loadGroup(gid) {
     } catch (error) { return null; }
   }
   if (!DATASET) return null;
-  const response = await hfFetch(`${API}/datasets/${DATASET}/raw/main/${datasetPath(gid)}`);
-  if (!response.ok) return null;
-  const text = await response.text();
-  let parsed = null;
-  try { parsed = JSON.parse(text); } catch (error) { return null; }
-  groups.set(gid, parsed);
-  return parsed;
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await hfFetch(`${API}/datasets/${DATASET}/raw/main/${datasetPath(gid)}`);
+      if (response.status === 404) return null; // المجموعة فعلًا مش موجودة
+      if (!response.ok) {
+        lastError = new Error(`storage read failed ${response.status}`);
+        lastError.status = response.status;
+      } else {
+        const parsed = JSON.parse(await response.text());
+        groups.set(gid, parsed);
+        return parsed;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+  }
+  // التخزين مش متاح: ما نرجّعش «مش موجودة»، ده خطأ مؤقت
+  const error = new Error('storage_unavailable');
+  error.storage = true;
+  error.detail = lastError ? String(lastError.message || lastError) : '';
+  throw error;
 }
 
 async function persist(group) {
+  // نسخة محلية سريعة (تنجّي من إعادة تشغيل قبل وصول الكتابة للتخزين)
+  try {
+    const fs = await import('node:fs/promises');
+    await fs.mkdir('/tmp/cashflow-groups', { recursive: true });
+    await fs.writeFile(`/tmp/cashflow-groups/${group.gid}.json`, JSON.stringify(group), 'utf8');
+  } catch (error) { /* القرص مش متاح */ }
   if (STORE_DIR) {
     const fs = await import('node:fs/promises');
     await fs.mkdir(STORE_DIR, { recursive: true });
@@ -257,7 +285,12 @@ const server = http.createServer(async (req, res) => {
     if (match) {
       const gid = match[1];
       const rest = match[2] || '';
-      const group = await loadGroup(gid);
+      let group = null;
+      try { group = await loadGroup(gid); }
+      catch (error) {
+        if (error && error.storage) return send(res, 503, { error: 'storage_unavailable', detail: error.detail || '' });
+        throw error;
+      }
       if (!group) return send(res, 404, { error: 'group_not_found' });
       const device = deviceFromAuth(group, req);
       if (!device) return send(res, 401, { error: 'unauthorized' });
