@@ -87,6 +87,29 @@ async function loadGroup(gid) {
   throw error;
 }
 
+/** يتأكد إن المجموعة اتقرأت من التخزين فعلًا بعد الكتابة */
+async function verifyStored(gid) {
+  if (STORE_DIR) {
+    try {
+      const fs = await import('node:fs/promises');
+      const parsed = JSON.parse(await fs.readFile(`${STORE_DIR}/${gid}.json`, 'utf8'));
+      return parsed && parsed.gid === gid;
+    } catch (error) { return false; }
+  }
+  if (!DATASET) return true; // وضع الذاكرة (اختبارات)
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      const response = await hfFetch(`${API}/datasets/${DATASET}/raw/main/${datasetPath(gid)}`);
+      if (response.ok) {
+        const parsed = JSON.parse(await response.text());
+        if (parsed && parsed.gid === gid) return true;
+      }
+    } catch (error) { /* نحاول تاني */ }
+    await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+  }
+  return false;
+}
+
 async function persist(group) {
   // نسخة محلية سريعة (تنجّي من إعادة تشغيل قبل وصول الكتابة للتخزين)
   try {
@@ -251,8 +274,20 @@ const server = http.createServer(async (req, res) => {
       groups.set(gid, group);
       // إنشاء المجموعة هو الأساس: بنستنى حفظه قبل ما نرجّع التوكن،
       // فما ينفعش الجهاز يبقى معاه توكن لمجموعة مش موجودة على التخزين.
-      let durable = true;
-      try { await serialize(gid, () => persist(group)); } catch (error) { durable = false; schedulePersist(gid); }
+      // ما نرجّعش توكن لمجموعة مش مضمون إنها على التخزين: نكتب، نقرأ تاني للتأكد،
+      // ولو ما اتأكدتش بنحاول تاني وبنرجّع خطأ واضح بدل نجاح مش مضمون.
+      let durable = false;
+      for (let attempt = 0; attempt < 2 && !durable; attempt += 1) {
+        try {
+          await serialize(gid, () => persist(group));
+          durable = await verifyStored(gid);
+        } catch (error) { durable = false; }
+        if (!durable) await new Promise((resolve) => setTimeout(resolve, 700));
+      }
+      if (!durable) {
+        schedulePersist(gid);
+        return send(res, 503, { error: 'durable_write_failed', groupId: gid, requestId, detail: 'the set was not confirmed on storage' });
+      }
       group.durableSeq = 0;
       requestIndex.set(requestId, gid);
       if (requestId) serialize(gid, () => writeRequestIndex(requestId, gid)).catch(() => {});
