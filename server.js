@@ -191,8 +191,24 @@ const server = http.createServer(async (req, res) => {
     // إنشاء مجموعة جديدة (الجهاز الأول = المسؤول)
     if (path === '/v1/groups' && req.method === 'POST') {
       const body = await readJson(req);
+      // إنشاء آمن للتكرار: نفس requestId بيرجّع نفس المجموعة بدل ما يعمل مجموعة جديدة
+      const requestId = String(body.requestId || '').slice(0, 64);
+      if (requestId) {
+        const existingGid = await findGroupByRequestId(requestId);
+        if (existingGid) {
+          const existing = await loadGroup(existingGid);
+          if (existing) {
+            const { device, token } = newDevice(body.deviceName);
+            existing.devices.push(device);
+            send(res, 200, { groupId: existing.gid, deviceId: device.id, deviceToken: token, admin: false, resumed: true });
+            schedulePersist(existing.gid);
+            return undefined;
+          }
+        }
+      }
       const gid = rand(12);
       const group = newGroupState(gid);
+      group.clientRequestId = requestId || '';
       const { device, token } = newDevice(body.deviceName);
       group.devices.push(device);
       group.adminDeviceId = device.id;
@@ -201,6 +217,8 @@ const server = http.createServer(async (req, res) => {
       // فما ينفعش الجهاز يبقى معاه توكن لمجموعة مش موجودة على التخزين.
       await serialize(gid, () => persist(group));
       group.durableSeq = 0;
+      requestIndex.set(requestId, gid);
+      if (requestId) serialize(gid, () => writeRequestIndex(requestId, gid)).catch(() => {});
       return send(res, 201, { groupId: gid, deviceId: device.id, deviceToken: token, admin: true });
     }
 
@@ -345,6 +363,43 @@ async function writePairIndex(code, gid, expiresAt) {
     throw new Error(`pair index write failed ${response.status}: ${detail}`);
   }
   codeIndex.set(code, gid);
+}
+
+const requestIndex = new Map(); // requestId -> gid
+
+async function findGroupByRequestId(requestId) {
+  if (requestIndex.has(requestId)) return requestIndex.get(requestId);
+  if (STORE_DIR) {
+    try {
+      const fs = await import('node:fs/promises');
+      const files = await fs.readdir(STORE_DIR);
+      for (const file of files) {
+        const parsed = JSON.parse(await fs.readFile(`${STORE_DIR}/${file}`, 'utf8'));
+        if (parsed && parsed.clientRequestId === requestId) { requestIndex.set(requestId, parsed.gid); return parsed.gid; }
+      }
+    } catch (error) { return null; }
+    return null;
+  }
+  if (!DATASET) return null;
+  try {
+    const response = await hfFetch(`${API}/datasets/${DATASET}/raw/main/requests/${requestId}.json`);
+    if (!response.ok) return null;
+    const row = JSON.parse(await response.text());
+    if (row && row.gid) { requestIndex.set(requestId, row.gid); return row.gid; }
+  } catch (error) { return null; }
+  return null;
+}
+
+async function writeRequestIndex(requestId, gid) {
+  if (!requestId) return;
+  requestIndex.set(requestId, gid);
+  if (!DATASET) return;
+  try {
+    const content = Buffer.from(JSON.stringify({ gid }), 'utf8').toString('base64');
+    const header = JSON.stringify({ key: 'header', value: { summary: `cashflow request ${requestId.slice(0, 8)}`, description: '' } });
+    const fileLine = JSON.stringify({ key: 'file', value: { path: `requests/${requestId}.json`, encoding: 'base64', content } });
+    await hfFetch(`${API}/datasets/${DATASET}/commit/main`, { method: 'POST', headers: { 'Content-Type': 'application/x-ndjson' }, body: `${header}\n${fileLine}\n` });
+  } catch (error) { /* الفهرس في الذاكرة يكفي لنفس العملية */ }
 }
 
 async function findGroupByCode(code) {
