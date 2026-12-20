@@ -55,7 +55,7 @@ async function loadGroup(gid) {
 async function persist(group) {
   if (!DATASET) return;
   const content = Buffer.from(JSON.stringify(group), 'utf8').toString('base64');
-  const header = JSON.stringify({ summary: `cashflow sync ${group.gid} seq ${group.events.length}`, description: '' });
+  const header = JSON.stringify({ key: 'header', value: { summary: `cashflow sync ${group.gid} seq ${group.events.length}`, description: '' } });
   const fileLine = JSON.stringify({ key: 'file', value: { path: datasetPath(group.gid), encoding: 'base64', content } });
   const body = `${header}\n${fileLine}\n`;
   const response = await hfFetch(`${API}/datasets/${DATASET}/commit/main`, {
@@ -280,7 +280,7 @@ const server = http.createServer(async (req, res) => {
 async function writePairIndex(code, gid, expiresAt) {
   if (!DATASET) { codeIndex.set(code, gid); return; }
   const content = Buffer.from(JSON.stringify({ gid, expiresAt }), 'utf8').toString('base64');
-  const header = JSON.stringify({ summary: `cashflow pair code ${code.slice(0, 2)}**`, description: '' });
+  const header = JSON.stringify({ key: 'header', value: { summary: `cashflow pair code ${code.slice(0, 2)}**`, description: '' } });
   const fileLine = JSON.stringify({ key: 'file', value: { path: `pairs/${code}.json`, encoding: 'base64', content } });
   const response = await hfFetch(`${API}/datasets/${DATASET}/commit/main`, {
     method: 'POST', headers: { 'Content-Type': 'application/x-ndjson' }, body: `${header}\n${fileLine}\n`,
