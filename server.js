@@ -246,6 +246,10 @@ const server = http.createServer(async (req, res) => {
         const pair = { code, createdAt: now(), expiresAt: new Date(Date.now() + PAIR_TTL_MS).toISOString(), bundle: '', claimed: false };
         group.pairs = group.pairs.filter((p) => p.code !== code).concat(pair);
         send(res, 201, { code, expiresAt: pair.expiresAt });
+        // الفهرس في الذاكرة فورًا عشان الكود يبقى قابل للاستخدام على طول،
+        // وكتابته على التخزين بتكمل في الخلفية (لو الخادم عمل restart قبل ما تخلص،
+        // الكود بيضيع وعمره ١٠ دقايق أصلًا فالمستخدم بيعمل كود جديد).
+        codeIndex.set(code, gid);
         schedulePersist(gid);
         serialize(gid, async () => { await writePairIndex(code, gid, pair.expiresAt); }).catch(() => {});
         return undefined;
