@@ -15,8 +15,13 @@ const MAX_EVENTS = 500;
 const PAIR_TTL_MS = 10 * 60 * 1000;
 const CODE_TTL_MS = 10 * 60 * 1000;
 
+const PERSIST_DELAY_MS = Number(process.env.PERSIST_DELAY_MS || 1200);
+const STORE_DIR = process.env.STORE_DIR || '';
+
 const groups = new Map(); // gid -> group state
 const writeQueue = new Map(); // gid -> promise chain
+const dirtyTimers = new Map(); // gid -> timer
+const persisting = new Set(); // gid -> write in flight
 
 const now = () => new Date().toISOString();
 const rand = (bytes = 24) => crypto.randomBytes(bytes).toString('base64url');
@@ -42,6 +47,14 @@ async function hfFetch(url, options = {}) {
 
 async function loadGroup(gid) {
   if (groups.has(gid)) return groups.get(gid);
+  if (STORE_DIR) {
+    try {
+      const fs = await import('node:fs/promises');
+      const parsed = JSON.parse(await fs.readFile(`${STORE_DIR}/${gid}.json`, 'utf8'));
+      groups.set(gid, parsed);
+      return parsed;
+    } catch (error) { return null; }
+  }
   if (!DATASET) return null;
   const response = await hfFetch(`${API}/datasets/${DATASET}/raw/main/${datasetPath(gid)}`);
   if (!response.ok) return null;
@@ -53,6 +66,12 @@ async function loadGroup(gid) {
 }
 
 async function persist(group) {
+  if (STORE_DIR) {
+    const fs = await import('node:fs/promises');
+    await fs.mkdir(STORE_DIR, { recursive: true });
+    await fs.writeFile(`${STORE_DIR}/${group.gid}.json`, JSON.stringify(group), 'utf8');
+    return;
+  }
   if (!DATASET) return;
   const content = Buffer.from(JSON.stringify(group), 'utf8').toString('base64');
   const header = JSON.stringify({ key: 'header', value: { summary: `cashflow sync ${group.gid} seq ${group.events.length}`, description: '' } });
@@ -67,6 +86,30 @@ async function persist(group) {
     const detail = (await response.text()).slice(0, 300);
     throw new Error(`dataset commit failed ${response.status}: ${detail}`);
   }
+}
+
+function schedulePersist(gid) {
+  if (dirtyTimers.has(gid)) return;
+  const timer = setTimeout(() => { dirtyTimers.delete(gid); runPersist(gid); }, PERSIST_DELAY_MS);
+  if (timer.unref) timer.unref();
+  dirtyTimers.set(gid, timer);
+}
+
+async function runPersist(gid) {
+  const group = groups.get(gid);
+  if (!group) return;
+  if (persisting.has(gid)) { schedulePersist(gid); return; }
+  persisting.add(gid);
+  const covered = group.events.length;
+  try {
+    await persist(group);
+    group.durableSeq = covered;
+  } catch (error) {
+    schedulePersist(gid);
+  } finally {
+    persisting.delete(gid);
+  }
+  if (group.events.length > covered) schedulePersist(gid);
 }
 
 function serialize(gid, work) {
@@ -154,7 +197,10 @@ const server = http.createServer(async (req, res) => {
       group.devices.push(device);
       group.adminDeviceId = device.id;
       groups.set(gid, group);
+      // إنشاء المجموعة هو الأساس: بنستنى حفظه قبل ما نرجّع التوكن،
+      // فما ينفعش الجهاز يبقى معاه توكن لمجموعة مش موجودة على التخزين.
       await serialize(gid, () => persist(group));
+      group.durableSeq = 0;
       return send(res, 201, { groupId: gid, deviceId: device.id, deviceToken: token, admin: true });
     }
 
@@ -177,7 +223,7 @@ const server = http.createServer(async (req, res) => {
       pair.claimed = true;
       pair.claimedAt = now();
       send(res, 200, { groupId: gid, bundle: pair.bundle, deviceId: device.id, deviceToken: token, admin: false });
-      serialize(gid, () => persist(group)).catch(() => {});
+      schedulePersist(gid);
       return undefined;
     }
 
@@ -200,10 +246,8 @@ const server = http.createServer(async (req, res) => {
         const pair = { code, createdAt: now(), expiresAt: new Date(Date.now() + PAIR_TTL_MS).toISOString(), bundle: '', claimed: false };
         group.pairs = group.pairs.filter((p) => p.code !== code).concat(pair);
         send(res, 201, { code, expiresAt: pair.expiresAt });
-        serialize(gid, async () => {
-          await persist(group);
-          await writePairIndex(code, gid, pair.expiresAt);
-        }).catch(() => {});
+        schedulePersist(gid);
+        serialize(gid, async () => { await writePairIndex(code, gid, pair.expiresAt); }).catch(() => {});
         return undefined;
       }
 
@@ -216,7 +260,7 @@ const server = http.createServer(async (req, res) => {
         if (!pair) return send(res, 404, { error: 'code_not_found' });
         pair.bundle = String(body.bundle);
         send(res, 200, { ok: true, expiresAt: pair.expiresAt });
-        serialize(gid, () => persist(group)).catch(() => {});
+        schedulePersist(gid);
         return undefined;
       }
 
@@ -224,28 +268,30 @@ const server = http.createServer(async (req, res) => {
       if (rest === 'events' && req.method === 'POST') {
         const body = await readJson(req);
         const list = Array.isArray(body.events) ? body.events.slice(0, MAX_EVENTS) : [];
-        return serialize(gid, async () => {
-          const known = new Map(group.events.map((event) => [event.id, event.seq]));
-          const accepted = [];
-          for (const item of list) {
-            const id = String(item.id || '').slice(0, 80);
-            const ct = String(item.ct || '');
-            if (!id || !ct || ct.length > 200_000) continue;
-            if (known.has(id)) { accepted.push({ id, seq: known.get(id), duplicate: true }); continue; }
-            const seq = group.events.length + 1;
-            group.events.push({ seq, id, ct, ts: String(item.ts || now()).slice(0, 40), deviceId: device.id });
-            known.set(id, seq);
-            accepted.push({ id, seq, duplicate: false });
-          }
-          if (accepted.length) await persist(group);
-          return send(res, 200, { accepted, lastSeq: group.events.length });
-        });
+        // الرد بيطلع فورًا: الأحداث في الذاكرة، والحفظ على التخزين بيكمل في الخلفية
+        // ومُدمج (كتابة واحدة لأحدث حالة). العميل ما بيعتبرش الحدث محفوظ غير لما
+        // يشوف durableSeq وصل لرقمه، ولو ما وصلش بيعيد إرساله (والخادم بيتجاهل المكرر).
+        const known = new Map(group.events.map((event) => [event.id, event.seq]));
+        const accepted = [];
+        for (const item of list) {
+          const id = String(item.id || '').slice(0, 80);
+          const ct = String(item.ct || '');
+          if (!id || !ct || ct.length > 200_000) continue;
+          if (known.has(id)) { accepted.push({ id, seq: known.get(id), duplicate: true }); continue; }
+          const seq = group.events.length + 1;
+          group.events.push({ seq, id, ct, ts: String(item.ts || now()).slice(0, 40), deviceId: device.id });
+          known.set(id, seq);
+          accepted.push({ id, seq, duplicate: false });
+        }
+        send(res, 200, { accepted, lastSeq: group.events.length, durableSeq: group.durableSeq || 0 });
+        if (accepted.length) schedulePersist(gid);
+        return undefined;
       }
 
       if (rest === 'events' && req.method === 'GET') {
         const since = Math.max(0, Number(url.searchParams.get('since') || 0));
         const events = group.events.filter((event) => event.seq > since).slice(0, 1000);
-        return send(res, 200, { events, lastSeq: group.events.length });
+        return send(res, 200, { events, lastSeq: group.events.length, durableSeq: group.durableSeq || 0 });
       }
 
       if (rest === 'devices' && req.method === 'GET') {
@@ -265,13 +311,13 @@ const server = http.createServer(async (req, res) => {
           if (!target) return send(res, 404, { error: 'device_not_found' });
           target.revoked = true;
           target.revokedAt = now();
-          await persist(group);
+          schedulePersist(gid);
           return send(res, 200, { ok: true, deviceId: target.id });
         });
       }
 
       if (rest === 'state' && req.method === 'GET') {
-        return send(res, 200, { lastSeq: group.events.length, devices: group.devices.length, activeDevices: group.devices.filter((d) => !d.revoked).length, createdAt: group.createdAt });
+        return send(res, 200, { lastSeq: group.events.length, durableSeq: group.durableSeq || 0, devices: group.devices.length, activeDevices: group.devices.filter((d) => !d.revoked).length, createdAt: group.createdAt });
       }
     }
 
