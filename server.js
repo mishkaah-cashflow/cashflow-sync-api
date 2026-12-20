@@ -15,7 +15,7 @@ const MAX_EVENTS = 500;
 const PAIR_TTL_MS = 10 * 60 * 1000;
 const CODE_TTL_MS = 10 * 60 * 1000;
 
-const PERSIST_DELAY_MS = Number(process.env.PERSIST_DELAY_MS || 1200);
+const PERSIST_DELAY_MS = Number(process.env.PERSIST_DELAY_MS || 20000);
 const STORE_DIR = process.env.STORE_DIR || '';
 
 const groups = new Map(); // gid -> group state
@@ -84,7 +84,9 @@ async function persist(group) {
   });
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 300);
-    throw new Error(`dataset commit failed ${response.status}: ${detail}`);
+    const error = new Error(`dataset commit failed ${response.status}: ${detail}`);
+    error.status = response.status;
+    throw error;
   }
 }
 
@@ -105,7 +107,13 @@ async function runPersist(gid) {
     await persist(group);
     group.durableSeq = covered;
   } catch (error) {
-    schedulePersist(gid);
+    // حد التخزين اليومي (429) أو أي عطل مؤقت: نحاول تاني بعد فترة أطول،
+    // والبيانات بتفضل في الذاكرة والعميل بيعيد الإرسال لحد ما تتأكد.
+    const wait = error && error.status === 429 ? 120000 : PERSIST_DELAY_MS * 2;
+    if (dirtyTimers.has(gid)) { clearTimeout(dirtyTimers.get(gid)); dirtyTimers.delete(gid); }
+    const timer = setTimeout(() => { dirtyTimers.delete(gid); runPersist(gid); }, wait);
+    if (timer.unref) timer.unref();
+    dirtyTimers.set(gid, timer);
   } finally {
     persisting.delete(gid);
   }
@@ -215,11 +223,12 @@ const server = http.createServer(async (req, res) => {
       groups.set(gid, group);
       // إنشاء المجموعة هو الأساس: بنستنى حفظه قبل ما نرجّع التوكن،
       // فما ينفعش الجهاز يبقى معاه توكن لمجموعة مش موجودة على التخزين.
-      await serialize(gid, () => persist(group));
+      let durable = true;
+      try { await serialize(gid, () => persist(group)); } catch (error) { durable = false; schedulePersist(gid); }
       group.durableSeq = 0;
       requestIndex.set(requestId, gid);
       if (requestId) serialize(gid, () => writeRequestIndex(requestId, gid)).catch(() => {});
-      return send(res, 201, { groupId: gid, deviceId: device.id, deviceToken: token, admin: true });
+      return send(res, 201, { groupId: gid, deviceId: device.id, deviceToken: token, admin: true, durable });
     }
 
     const match = /^\/v1\/groups\/([A-Za-z0-9_-]{6,40})(?:\/(.*))?$/.exec(path);
@@ -269,7 +278,6 @@ const server = http.createServer(async (req, res) => {
         // الكود بيضيع وعمره ١٠ دقايق أصلًا فالمستخدم بيعمل كود جديد).
         codeIndex.set(code, gid);
         schedulePersist(gid);
-        serialize(gid, async () => { await writePairIndex(code, gid, pair.expiresAt); }).catch(() => {});
         return undefined;
       }
 
@@ -404,16 +412,12 @@ async function writeRequestIndex(requestId, gid) {
 
 async function findGroupByCode(code) {
   if (codeIndex.has(code)) return codeIndex.get(code);
-  if (!DATASET) return null;
-  const response = await hfFetch(`${API}/datasets/${DATASET}/raw/main/pairs/${code}.json`);
-  if (!response.ok) return null;
-  try {
-    const row = JSON.parse(await response.text());
-    if (!row || !row.gid) return null;
-    if (row.expiresAt && new Date(row.expiresAt).getTime() < Date.now()) return null;
-    codeIndex.set(code, row.gid);
-    return row.gid;
-  } catch (error) { return null; }
+  // ما فيش ملف فهرس منفصل: الكود متسجل جوه ملف المجموعة، وبنلاقيه لو المجموعة محمّلة.
+  for (const [gid, group] of groups.entries()) {
+    const pair = (group.pairs || []).find((p) => p.code === code && !p.claimed);
+    if (pair && new Date(pair.expiresAt).getTime() > Date.now()) { codeIndex.set(code, gid); return gid; }
+  }
+  return null;
 }
 
 const codeIndex = new Map(); // code -> gid (ذاكرة فقط، والأصل في التخزين)
